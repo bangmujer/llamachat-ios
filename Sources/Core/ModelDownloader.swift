@@ -426,7 +426,8 @@ public final class ModelDownloadManager: ObservableObject {
                 guard runtime.state == .probing else { return }
                 if let error {
                     runtime.state = .failed
-                    runtime.errorMessage = "Gagal memeriksa file: \(error.localizedDescription)"
+                    let nsError = error as NSError
+                    runtime.errorMessage = "Gagal memeriksa file: \(error.localizedDescription) (kode \(nsError.code), \(nsError.domain), host: \(url.host ?? "-"))"
                     self.runtimes[id] = runtime
                     self.publish()
                     return
