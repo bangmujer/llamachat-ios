@@ -1180,7 +1180,9 @@ final class BackgroundDownloadDelegate: NSObject, URLSessionDataDelegate {
     private var workers: [Int: SegmentWorker] = [:]
     private let lock = NSLock()
 
-    func register(taskIdentifier: Int, worker: SegmentWorker) {
+    // fileprivate: parameternya memakai SegmentWorker yang private
+    // di file ini — method internal menggagalkan compile (run #164).
+    fileprivate func register(taskIdentifier: Int, worker: SegmentWorker) {
         lock.lock()
         defer { lock.unlock() }
         workers[taskIdentifier] = worker
