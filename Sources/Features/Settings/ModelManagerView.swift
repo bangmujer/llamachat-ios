@@ -138,7 +138,7 @@ public struct ModelManagerView: View {
                 }
 
                 Section {
-                    Text("Build ini: ikon per model (inisial + warna) + diagnosis kecepatan per segmen + Live Activity download di Dynamic Island + Jeda memakai resume per byte; tombol Batal meminta konfirmasi dulu.")
+                    Text("Build ini: Live Activity (kunci NSSupportsLiveActivities) + ikon per model (inisial + warna) + diagnosis kecepatan per segmen + Jeda memakai resume per byte; tombol Batal meminta konfirmasi dulu.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     Text("Live Activity: \(downloader.liveActivityStatus)")
