@@ -33,9 +33,11 @@ Download dan chat berjalan di latar belakang (assertion generation +
 download, notifikasi lokal saat selesai di background). Download yang
 sedang berjalan tampil sebagai Live Activity di Dynamic Island + Lock
 Screen (widget extension; butuh tes on-device di install
-unsigned/TrollStore). Setiap model di Model Manager memakai ikon
-avatar publisher-nya langsung dari server Hugging Face (endpoint
-`/api/avatars/…`; monogram huruf kalau avatar tidak bisa dimuat).
+unsigned/TrollStore). Setiap model di Model Manager memakai tile ikon sendiri (dua huruf
+awal nama + warna tetap per model). Hugging Face tidak menyediakan
+gambar per model — foto avatar publisher membuat banyak model
+berbeda menampilkan foto yang sama sehingga ikon terlihat tidak
+sesuai, jadi avatar server tidak lagi dipakai.
 Panel diagnosis sementara di Model Manager menampilkan kecepatan per
 segmen, protokol HTTP ternegosiasi, status HTTP, TTFB, dan hitungan
 retry/error untuk menyelidiki selisih kecepatan download dengan MDM
