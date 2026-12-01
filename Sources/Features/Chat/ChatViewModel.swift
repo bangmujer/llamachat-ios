@@ -391,8 +391,16 @@ public final class ChatViewModel: ObservableObject {
                     id: last.id, role: last.role, content: last.content + "\n/no_think"
                 )
             }
+            // Template diselesaikan sekali untuk semua render di giliran
+            // ini. addSpecialTokens = false hanya untuk Llama 3:
+            // renderLlama3 sudah menulis <|begin_of_text|> sendiri; BOS
+            // kedua dari tokenizer merusak generation Llama (lihat
+            // tokenize di LlamaEngine+Generation). Keluarga lain tidak
+            // menulis BOS sendiri, jadi tetap memakai default tokenizer.
+            let resolvedTemplateKind = ChatTemplate.resolve(kind: templateKind, metadata: loadedDescriptor?.chatTemplate)
+            let addSpecialTokens = resolvedTemplateKind != .llama3
             var prompt = ChatTemplate.render(
-                kind: ChatTemplate.resolve(kind: templateKind, metadata: loadedDescriptor?.chatTemplate),
+                kind: resolvedTemplateKind,
                 systemPrompt: systemPrompt,
                 messages: history
             )
@@ -420,12 +428,12 @@ public final class ChatViewModel: ObservableObject {
             if !ToolPreferences.enabledTools.isEmpty {
                 let toolSystemPrompt = systemPrompt + "\n\n" + ToolPrompt.preamble(for: ToolPreferences.enabledTools)
                 let decisionPrompt = ChatTemplate.render(
-                    kind: ChatTemplate.resolve(kind: templateKind, metadata: loadedDescriptor?.chatTemplate),
+                    kind: resolvedTemplateKind,
                     systemPrompt: toolSystemPrompt,
                     messages: history
                 )
                 statusText = "Memeriksa apakah perlu tool…"
-                let decision = await collectGeneration(prompt: decisionPrompt, parameters: parameters)
+                let decision = await collectGeneration(prompt: decisionPrompt, parameters: parameters, addSpecial: addSpecialTokens)
 
                 if let failure = decision.failure {
                     removeMessageIfEmpty(assistantId)
@@ -465,7 +473,7 @@ public final class ChatViewModel: ObservableObject {
                         content: "Hasil tool '\(call.tool.rawValue)':\n\(result)\nJawablah pertanyaan pengguna memakai hasil ini. Jangan mengklaim tool belum dijalankan."
                     )]
                     prompt = ChatTemplate.render(
-                        kind: ChatTemplate.resolve(kind: templateKind, metadata: loadedDescriptor?.chatTemplate),
+                        kind: resolvedTemplateKind,
                         systemPrompt: systemPrompt,
                         messages: historyWithResult
                     )
@@ -486,7 +494,7 @@ public final class ChatViewModel: ObservableObject {
                 }
             }
 
-            let stream = await engine.generate(prompt: prompt, parameters: parameters)
+            let stream = await engine.generate(prompt: prompt, parameters: parameters, addSpecial: addSpecialTokens)
             var pendingText = ""
             var lastFlush = ContinuousClock().now
             var outcome: DoneReason?
@@ -597,10 +605,11 @@ public final class ChatViewModel: ObservableObject {
     /// menampilkan ke bubble. Dipakai langkah keputusan tool.
     private func collectGeneration(
         prompt: String,
-        parameters: SamplingParameters
+        parameters: SamplingParameters,
+        addSpecial: Bool
     ) async -> CollectedGeneration {
         var result = CollectedGeneration()
-        let stream = await engine.generate(prompt: prompt, parameters: parameters)
+        let stream = await engine.generate(prompt: prompt, parameters: parameters, addSpecial: addSpecial)
         for await event in stream {
             if Task.isCancelled { break }
             switch event {
