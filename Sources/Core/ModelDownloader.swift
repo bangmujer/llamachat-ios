@@ -222,6 +222,11 @@ public final class ModelDownloadManager: ObservableObject {
     private var lastLiveActivityState: ItemState?
 
     private init() {
+        // Sambungkan sesi download background SEGERA di setiap
+        // peluncuran (termasuk saat sistem membangunkan app untuk
+        // event sesi): tanpa ini, tugas baru setelah kill gagal
+        // -997 massal (pola yang terbukti di MDM, 1 Des 2026).
+        BackgroundDownloadSession.ensureSession()
         NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil, queue: nil
@@ -1199,6 +1204,15 @@ final class BackgroundDownloadDelegate: NSObject, URLSessionDownloadDelegate {
         workers[taskIdentifier] = nil
     }
 
+    /// Apakah task ini punya pemilik di proses ini. Dipakai
+    /// rekonsiliasi sesi: tugas tanpa worker adalah yatim dari
+    /// peluncuran sebelumnya.
+    func hasWorker(taskIdentifier: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return workers[taskIdentifier] != nil
+    }
+
     private func worker(for taskIdentifier: Int) -> SegmentWorker? {
         lock.lock()
         defer { lock.unlock() }
@@ -1281,6 +1295,37 @@ enum BackgroundDownloadSession {
         )
         session = created
         return created
+    }
+
+    /// Sesi yang sudah direkonsiliasi: hanya sesi yang baru dibuat
+    /// yang direkonsiliasi, sekali.
+    private static var reconciledSession: URLSession?
+
+    /// Buat sesi SEGERA saat app diluncurkan (termasuk saat sistem
+    /// membangunkan app di background untuk event sesi), supaya
+    /// daemon menyambungkan kembali tugas-tugas lama ke delegate
+    /// proses ini SEBELUM ada tugas baru dibuat. Pola malas yang
+    /// lama membuat tugas baru setelah kill gagal -997 massal di
+    /// MDM (log perangkat 1 Des 2026) — pola yang sama di sini.
+    /// Memanggilnya berulang aman: sesi yang sudah ada dipakai
+    /// lagi, dan rekonsiliasi hanya jalan sekali per sesi baru.
+    static func ensureSession() {
+        let created = sharedSession()
+        lock.lock()
+        let needsReconcile = reconciledSession !== created
+        if needsReconcile { reconciledSession = created }
+        lock.unlock()
+        guard needsReconcile else { return }
+        created.getAllTasks { tasks in
+            var cancelled = 0
+            for task in tasks where !BackgroundDownloadDelegate.shared.hasWorker(taskIdentifier: task.taskIdentifier) {
+                task.cancel()
+                cancelled += 1
+            }
+            if cancelled > 0 {
+                print("[DL] tugas yatim dari peluncuran sebelumnya dibatalkan: \(cancelled) (byte di disk utuh, dipakai resume)")
+            }
+        }
     }
 
     static func storeBackgroundCompletionHandler(_ handler: @escaping () -> Void) {
