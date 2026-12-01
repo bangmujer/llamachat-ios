@@ -120,7 +120,7 @@ extension LlamaEngine {
             )))
             return
         }
-        print("[LlamaEngine] Prefill \(promptTokens.count) token, n_ctx=\(nCtx), maxTokens=\(parameters.maxTokens)")
+        print("[LlamaEngine] Prefill \(promptTokens.count) token, n_ctx=\(nCtx), maxTokens=\(parameters.isMaxTokensUnlimited ? "tanpa batas" : "\(parameters.maxTokens)")")
 
         // 2. Sampler chain untuk generation ini. Di-free di defer.
         //    JANGAN free sampler individual yang sudah masuk chain.
@@ -168,7 +168,7 @@ extension LlamaEngine {
         let startedAt = Date()
         var nextTokenToDecode: llama_token?
 
-        while generated < parameters.maxTokens {
+        while parameters.isMaxTokensUnlimited || generated < parameters.maxTokens {
             if Task.isCancelled {
                 let remainder = decoder.flush()
                 if !remainder.isEmpty { continuation.yield(.token(remainder)) }
