@@ -27,8 +27,9 @@ terkurasi (15 model, lengkap dengan keterangan kegunaan) dan
 downloader segmen paralel ala download manager (koneksi 1–60, maks 2
 file bersamaan, tahan jeda/gagal, retry otomatis 3x per segmen yang
 error, strip progres per segmen, resume per byte: Jeda tidak
-menghilangkan byte yang sudah diterima; sesi foreground secepat MDM,
-jeda-otomatis di background + lanjut-otomatis di foreground).
+menghilangkan byte yang sudah diterima; sesi background bersama
+secepat MDM (daemon sistem meneruskan download saat app di-background,
+tanpa jeda otomatis).
 Download dan chat berjalan di latar belakang (assertion generation +
 download, notifikasi lokal saat selesai di background). Download yang
 sedang berjalan tampil sebagai Live Activity di Dynamic Island + Lock

@@ -196,9 +196,11 @@ public final class ModelDownloadManager: ObservableObject {
     private var order: [UUID] = []
     private var lastPublishAt = Date.distantPast
 
-    /// Download yang di-jeda otomatis saat app pindah ke background,
-    /// untuk dilanjutkan otomatis saat kembali ke foreground. Jeda
-    /// manual pengguna TIDAK pernah masuk ke sini.
+    /// Download yang gagal selagi app di background, untuk
+    /// dilanjutkan otomatis saat kembali ke foreground. Jeda manual
+    /// pengguna TIDAK pernah masuk ke sini. (Dulu: jeda otomatis
+    /// saat background — tidak berlaku lagi sejak download jalan di
+    /// sesi background dan diteruskan daemon sistem.)
     private var autoPausedIDs: Set<UUID> = []
     /// True sejak didEnterBackground sampai willEnterForeground.
     /// Dipakai failItem: download yang gagal selagi background ikut
@@ -235,9 +237,10 @@ public final class ModelDownloadManager: ObservableObject {
         workQueue.async { [weak self] in
             guard let self else { return }
             // Pulihkan download yang belum selesai sebagai terjeda
-            // dari state.json. Sesi foreground tidak punya task yang
-            // bertahan melewati proses mati, jadi tidak ada yang
-            // diadopsi — Lanjutkan memulai lagi dari byte terakhir.
+            // dari state.json. Tugas background dari proses
+            // sebelumnya (app dibunuh saat download jalan) tidak
+            // diadopsi: router bersama membatalkan callback yatimnya,
+            // dan Lanjutkan memulai lagi dari byte terakhir.
             self.restoreInterruptedDownloads()
             self.publish()
         }
@@ -348,28 +351,13 @@ public final class ModelDownloadManager: ObservableObject {
 
     // MARK: - Jeda/lanjut otomatis latar belakang
 
-    /// App pindah ke background: jeda semua download aktif. Sesi
-    /// foreground tidak bertahan melewati suspensi proses, dan
-    /// membiarkan task menggantung hanya membuat mereka gagal tanpa
-    /// kepastian — jeda eksplisit menyimpan byte dan state dengan
-    /// bersih. Download yang di-jeda di sini dilanjutkan otomatis
-    /// di `enterForeground`.
+    /// App pindah ke background: download TIDAK dijeda lagi — sesi
+    /// background meneruskannya lewat daemon sistem, dan Live
+    /// Activity menampilkan progresnya. Yang tersisa hanya penanda,
+    /// supaya kegagalan selagi background tetap dilanjutkan
+    /// otomatis di `enterForeground`.
     private func enterBackground() {
         isInBackground = true
-        var changed = false
-        for id in order {
-            guard var runtime = runtimes[id],
-                  runtime.state == .downloading || runtime.state == .probing || runtime.state == .verifying
-            else { continue }
-            cancelWorkers(for: id, runtime: &runtime)
-            runtime.state = .paused
-            runtime.errorMessage = nil
-            runtimes[id] = runtime
-            autoPausedIDs.insert(id)
-            persistRecord(id: id)
-            changed = true
-        }
-        if changed { publish() }
     }
 
     private func enterForeground() {
@@ -565,7 +553,9 @@ public final class ModelDownloadManager: ObservableObject {
             url: url,
             partURL: partURL(for: record, index: index),
             startingReceived: segment.received,
-            range: range
+            range: range,
+            downloadID: id,
+            segmentIndex: index
         )
         worker.onProgress = { [weak self] bytes in
             self?.workQueue.async { self?.addProgress(id: id, index: index, bytes: bytes) }
@@ -714,9 +704,9 @@ public final class ModelDownloadManager: ObservableObject {
         cancelWorkers(for: id, runtime: &runtime)
         runtime.state = .failed
         runtime.errorMessage = message
-        // Gagal selagi app di background (mis. suspensi mematikan
-        // koneksi sebelum jeda-otomatis sempat jalan): tandai untuk
-        // lanjut otomatis saat kembali ke foreground, seperti jeda.
+        // Gagal selagi app di background (mis. jaringan putus saat
+        // download jalan di sesi background): tandai untuk lanjut
+        // otomatis saat kembali ke foreground, seperti jeda.
         if isInBackground {
             autoPausedIDs.insert(id)
         }
@@ -1164,6 +1154,151 @@ private struct SegmentAttemptReport {
     var timeToFirstByteMs: Int?
 }
 
+/// Sesi background bersama + router delegate-nya untuk download
+/// model. Satu sesi untuk semua segmen semua download: daemon
+/// sistem (nsurlsessiond) meneruskan transfer walau app pindah ke
+/// background atau dibunuh iOS, dan Live Activity tinggal
+/// menampilkan progresnya.
+///
+/// Pola kecepatan yang dipertahankan dari sesi foreground lama
+/// (yang membuat download secepat MDM): antrean delegate konkuren
+/// + UA browser + segmen Range. Kunci: `isDiscretionary = false`
+/// (tugas langsung jalan, tidak ditunda sistem) dan
+/// `httpMaximumConnectionsPerHost` setinggi batas koneksi (satu sesi
+/// bersama harus tetap boleh membuka banyak koneksi ke satu host,
+/// seperti dulu satu sesi per segmen).
+///
+/// Router meneruskan callback ke `SegmentWorker` pemilik task
+/// (dicari lewat `taskIdentifier`); callback untuk task tanpa
+/// pemilik di proses ini (tugas yatim dari peluncuran sebelumnya)
+/// dibatalkan — byte yang sudah tertulis di file part tetap utuh
+/// dan dipakai lagi saat Lanjutkan, yang menghitung ulang dari
+/// ukuran file di disk.
+final class BackgroundDownloadDelegate: NSObject, URLSessionDataDelegate {
+    static let shared = BackgroundDownloadDelegate()
+
+    private var workers: [Int: SegmentWorker] = [:]
+    private let lock = NSLock()
+
+    func register(taskIdentifier: Int, worker: SegmentWorker) {
+        lock.lock()
+        defer { lock.unlock() }
+        workers[taskIdentifier] = worker
+    }
+
+    func unregister(taskIdentifier: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        workers[taskIdentifier] = nil
+    }
+
+    private func worker(for taskIdentifier: Int) -> SegmentWorker? {
+        lock.lock()
+        defer { lock.unlock() }
+        return workers[taskIdentifier]
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let worker = worker(for: dataTask.taskIdentifier) else {
+            completionHandler(.cancel)
+            return
+        }
+        worker.urlSession(session, dataTask: dataTask, didReceive: response, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let worker = worker(for: dataTask.taskIdentifier) else {
+            dataTask.cancel()
+            return
+        }
+        worker.urlSession(session, dataTask: dataTask, didReceive: data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let worker = worker(for: task.taskIdentifier) else { return }
+        worker.urlSession(session, task: task, didCompleteWithError: error)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard let worker = worker(for: task.taskIdentifier) else { return }
+        worker.urlSession(session, task: task, didFinishCollecting: metrics)
+    }
+
+    /// Semua event sesi background selesai diproses: serahkan
+    /// kembali kontrol ke sistem lewat completion handler yang
+    /// dititipkan AppDelegate.
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        if let handler = BackgroundDownloadSession.takeBackgroundCompletionHandler() {
+            handler()
+        }
+    }
+}
+
+/// Pemegang sesi background bersama. Sesi dibuat sekali per proses;
+/// tidak ada pengaturan proxy/Wi-Fi di app ini, jadi tidak ada
+/// sidik pengaturan yang membuatnya dibuat ulang.
+enum BackgroundDownloadSession {
+    static let identifier = "com.bangmujer.llamachat.downloads"
+
+    private static let lock = NSLock()
+    private static var session: URLSession?
+    private static var backgroundCompletionHandler: (() -> Void)?
+
+    /// Antrean delegate bersama: konkuren, supaya callback segmen
+    /// yang berbeda boleh jalan bersamaan (ini yang membuat pola
+    /// MDM cepat); callback untuk satu task tetap diserikan
+    /// URLSession. Batas 64 menampung koneksi 1-60 tanpa antrean
+    /// yang tersumbat.
+    static let delegateQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 64
+        queue.qualityOfService = .utility
+        return queue
+    }()
+
+    static func sharedSession() -> URLSession {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = session { return existing }
+        let config = URLSessionConfiguration.background(withIdentifier: identifier)
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 0
+        config.waitsForConnectivity = true
+        // Tugas yang dipicu pengguna harus langsung jalan, bukan
+        // ditunda sistem sampai kondisi "ideal" (discretionary).
+        config.isDiscretionary = false
+        // Bangunkan app saat event sesi tiba (progres, selesai).
+        config.sessionSendsLaunchEvents = true
+        config.httpMaximumConnectionsPerHost = ModelDownloadManager.maxConnections
+        let created = URLSession(
+            configuration: config,
+            delegate: BackgroundDownloadDelegate.shared,
+            delegateQueue: delegateQueue
+        )
+        session = created
+        return created
+    }
+
+    static func storeBackgroundCompletionHandler(_ handler: @escaping () -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        backgroundCompletionHandler = handler
+    }
+
+    static func takeBackgroundCompletionHandler() -> (() -> Void)? {
+        lock.lock()
+        defer { lock.unlock() }
+        let handler = backgroundCompletionHandler
+        backgroundCompletionHandler = nil
+        return handler
+    }
+}
+
 private final class SegmentWorker: NSObject, URLSessionDataDelegate {
 
     enum Outcome {
@@ -1182,17 +1317,23 @@ private final class SegmentWorker: NSObject, URLSessionDataDelegate {
     private let partURL: URL
     private let range: (start: Int64, end: Int64)?
     private let startingReceived: Int64
+    /// Kunci tugas untuk log/adopsi: ID download + indeks segmen.
+    private let downloadID: UUID
+    private let segmentIndex: Int
 
     var onProgress: ((Int64) -> Void)?
     var onFinished: ((Outcome) -> Void)?
 
-    private var session: URLSession?
     private var task: URLSessionDataTask?
     private var handle: FileHandle?
     private var received: Int64 = 0
     private var responseError: Error?
     private var sawRangeIgnored = false
     private var finished = false
+    /// Kunci penutup worker: `finish` bisa dipanggil dari jalur
+    /// metrik dan dari timer fallback yang berjalan di antrean
+    /// delegate bersama — hanya satu yang boleh menutup.
+    private let finishLock = NSLock()
     /// Diagnosis upaya ini: status HTTP, kapan mulai, kapan byte
     /// pertama tiba, dan metrik transaksi terakhir (protokol yang
     /// ternegosiasi + TTFB, dari `didFinishCollecting`). Dibaca
@@ -1211,18 +1352,21 @@ private final class SegmentWorker: NSObject, URLSessionDataDelegate {
     private var callbackQueue: OperationQueue?
     var lastAttemptReport: SegmentAttemptReport?
 
-    init(url: URL, partURL: URL, startingReceived: Int64, range: (start: Int64, end: Int64)?) {
+    init(url: URL, partURL: URL, startingReceived: Int64, range: (start: Int64, end: Int64)?, downloadID: UUID, segmentIndex: Int) {
         self.url = url
         self.partURL = partURL
         self.startingReceived = startingReceived
         self.range = range
         self.received = startingReceived
+        self.downloadID = downloadID
+        self.segmentIndex = segmentIndex
         super.init()
     }
 
-    /// Rekonsiliasi file part, buka handle, buat sesi + task, mulai.
-    /// Dipanggil di `workQueue` manager. Mengembalikan false kalau
-    /// file part tidak bisa disiapkan (manager memakai jalur retry).
+    /// Rekonsiliasi file part, buka handle, buat task di sesi
+    /// background bersama, mulai. Dipanggil di `workQueue` manager.
+    /// Mengembalikan false kalau file part tidak bisa disiapkan
+    /// (manager memakai jalur retry).
     @discardableResult
     func start() -> Bool {
         do {
@@ -1231,14 +1375,11 @@ private final class SegmentWorker: NSObject, URLSessionDataDelegate {
             finish(with: .failed(error))
             return false
         }
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 60
-        config.timeoutIntervalForResource = 0
-        config.waitsForConnectivity = true
-        let delegateQueue = OperationQueue()
-        self.callbackQueue = delegateQueue
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
-        self.session = session
+        // Sesi background bersama (daemon sistem meneruskan download
+        // walau app di-background/dibunuh). Worker tidak lagi punya
+        // sesi sendiri: delegate-nya router bersama.
+        self.callbackQueue = BackgroundDownloadSession.delegateQueue
+        let session = BackgroundDownloadSession.sharedSession()
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue(ModelDownloadManager.userAgentForWorker, forHTTPHeaderField: "User-Agent")
@@ -1247,15 +1388,18 @@ private final class SegmentWorker: NSObject, URLSessionDataDelegate {
             request.setValue("bytes=\(from)-\(range.end)", forHTTPHeaderField: "Range")
         }
         let task = session.dataTask(with: request)
+        task.taskDescription = "llama:\(downloadID.uuidString):\(segmentIndex)"
         self.task = task
         startedAt = Date()
+        BackgroundDownloadDelegate.shared.register(taskIdentifier: task.taskIdentifier, worker: self)
         task.resume()
         return true
     }
 
     func cancel() {
+        // Hanya task-nya yang dibatalkan — sesi dipakai bersama dan
+        // tidak boleh di-invalidate.
         task?.cancel()
-        session?.invalidateAndCancel()
     }
 
     /// Siapkan file part: buat direktori/file bila perlu, potong ekor
@@ -1280,11 +1424,16 @@ private final class SegmentWorker: NSObject, URLSessionDataDelegate {
     }
 
     private func finish(with outcome: Outcome) {
-        guard !finished else { return }
+        finishLock.lock()
+        guard !finished else {
+            finishLock.unlock()
+            return
+        }
         finished = true
-        // Bekukan laporan diagnosis upaya ini sebelum task/sesi
-        // dilepas: protokol + TTFB dari metrik transaksi, fallback
-        // ke selisih byte-pertama vs mulai bila metrik tak ada.
+        finishLock.unlock()
+        // Bekukan laporan diagnosis upaya ini sebelum task dilepas:
+        // protokol + TTFB dari metrik transaksi, fallback ke selisih
+        // byte-pertama vs mulai bila metrik tak ada.
         var timeToFirstByteMs: Int?
         if let metrics = pendingMetrics,
            let fetchStart = metrics.fetchStartDate,
@@ -1302,10 +1451,12 @@ private final class SegmentWorker: NSObject, URLSessionDataDelegate {
             try? handle.close()
             self.handle = nil
         }
-        // Lepaskan sesi supaya delegate (worker ini) dibebaskan dan
-        // tidak ada siklus retain session <-> delegate.
-        session?.finishTasksAndInvalidate()
-        session = nil
+        // Sesi dipakai bersama: jangan di-invalidate. Batalkan
+        // pendaftaran routing supaya callback telat untuk task ini
+        // diabaikan router.
+        if let task {
+            BackgroundDownloadDelegate.shared.unregister(taskIdentifier: task.taskIdentifier)
+        }
         task = nil
         onFinished?(outcome)
     }

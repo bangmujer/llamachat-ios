@@ -9,11 +9,13 @@ import UserNotifications
 ///   sistem). Kalau waktu itu habis sebelum jawaban selesai, proses
 ///   hanya ditangguhkan dan generation dilanjutkan lagi begitu app
 ///   kembali ke foreground; Task-nya TIDAK dibatalkan.
-/// - Download: `ModelDownloadManager` memakai sesi foreground
-///   (background `URLSession` di pacing sistem dan jauh lebih
-///   lambat). Assertion download dipegang selagi ada download aktif
-///   (`setDownloadsActive`), dan manager men-jeda otomatis saat app
-///   pindah ke background lalu lanjut otomatis saat kembali.
+/// - Download: `ModelDownloadManager` memakai satu sesi background
+///   bersama (non-discretionary), jadi daemon sistem meneruskan
+///   download walau app pindah ke background atau dibunuh — tidak
+///   ada lagi jeda otomatis saat background. Assertion download
+///   (`setDownloadsActive`) dipertahankan sebagai jendela ekstra
+///   untuk probe dan penyelesaian, dan dilepas saat tidak ada
+///   download aktif.
 /// - Notifikasi: kalau generation/download selesai selagi app di
 ///   background, notifikasi lokal dikirim — hanya bila pengguna
 ///   mengizinkan. Tanpa izin, semua tetap jalan, hanya tanpa
@@ -57,8 +59,9 @@ public enum BackgroundSupport {
     /// download aktif, dilepas saat tidak ada. Idempotent — panggilan
     /// berulang dengan nilai yang sama tidak melakukan apa-apa.
     /// Jendela ekstra ini (puluhan detik, batas sistem) memberi waktu
-    /// download berjalan sebentar setelah app pindah ke background,
-    /// sebelum jeda-otomatis manager bekerja.
+    /// probe dan penyelesaian berjalan sebentar setelah app pindah ke
+    /// background; transfer byte-nya sendiri diteruskan daemon sistem
+    /// lewat sesi background dan tidak bergantung pada assertion ini.
     @MainActor
     public static func setDownloadsActive(_ active: Bool) {
         if active {

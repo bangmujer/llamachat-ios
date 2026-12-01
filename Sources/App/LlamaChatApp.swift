@@ -13,10 +13,24 @@ import UIKit
 ///   tetap jalan tanpa riwayat tersimpan — kegagalan itu tidak boleh
 ///   membuat app tidak bisa dibuka sama sekali.
 /// - Satu-satunya network call adalah download model lewat sesi
-///   foreground di `ModelDownloadManager`, yang hanya jalan dari
-///   Model Manager atas inisiatif pengguna.
+///   background bersama di `ModelDownloadManager`, yang hanya jalan
+///   dari Model Manager atas inisiatif pengguna.
+/// AppDelegate hanya untuk event sesi download background: saat
+/// daemon sistem membangunkan app untuk event sesi (progres/selesai
+/// saat app di-background/dibunuh), iOS memanggil handler ini dan
+/// menitipkan completion handler yang WAJIB dipanggil setelah
+/// semua event diproses — router delegate sesi memanggilnya di
+/// `urlSessionDidFinishEvents`.
+final class LlamaChatAppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+        guard identifier == BackgroundDownloadSession.identifier else { return }
+        BackgroundDownloadSession.storeBackgroundCompletionHandler(completionHandler)
+    }
+}
+
 @main
 struct LlamaChatApp: App {
+    @UIApplicationDelegateAdaptor(LlamaChatAppDelegate.self) private var appDelegate
     @AppStorage("llamachat.colorScheme") private var colorSchemeChoice = AppearanceChoice.system.rawValue
 
     // Actor disimpan sebagai properti `let` di App. Semua method-nya
