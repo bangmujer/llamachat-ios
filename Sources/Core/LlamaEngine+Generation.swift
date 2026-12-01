@@ -40,15 +40,22 @@ extension LlamaEngine {
     /// Task produsen. Loop decode juga mengecek `Task.isCancelled` di
     /// tiap iterasi, jadi Stop benar-benar menghentikan decode, bukan
     /// hanya berhenti menampilkan token.
+    ///
+    /// `addSpecial`: teruskan ke tokenisasi. `false` HANYA untuk
+    /// template Llama 3, yang render-nya sudah menulis
+    /// `<|begin_of_text|>` sendiri; BOS kedua dari tokenizer merusak
+    /// generation Llama-3-Instruct (lihat `tokenize`).
     public func generate(
         prompt: String,
-        parameters: SamplingParameters
+        parameters: SamplingParameters,
+        addSpecial: Bool = true
     ) -> AsyncStream<GenerationEvent> {
         AsyncStream<GenerationEvent> { continuation in
             let producer = Task {
                 await self.runGeneration(
                     prompt: prompt,
                     parameters: parameters,
+                    addSpecial: addSpecial,
                     continuation: continuation
                 )
             }
@@ -61,6 +68,7 @@ extension LlamaEngine {
     private func runGeneration(
         prompt: String,
         parameters: SamplingParameters,
+        addSpecial: Bool,
         continuation: AsyncStream<GenerationEvent>.Continuation
     ) async {
         defer { continuation.finish() }
@@ -93,7 +101,7 @@ extension LlamaEngine {
         // 1. Tokenize. Selalu lewat llama_tokenize — tidak ada tokenizer manual.
         let promptTokens: [llama_token]
         do {
-            promptTokens = try tokenize(prompt, vocab: vocab)
+            promptTokens = try tokenize(prompt, vocab: vocab, addSpecial: addSpecial)
         } catch let error as AppError {
             continuation.yield(.failed(error))
             return
@@ -285,13 +293,24 @@ extension LlamaEngine {
 
     // MARK: - Tokenize / detokenize
 
-    private func tokenize(_ text: String, vocab: OpaquePointer) throws -> [llama_token] {
+    private func tokenize(_ text: String, vocab: OpaquePointer, addSpecial: Bool) throws -> [llama_token] {
         // add_special = true: BOS/EOS ditambah HANYA kalau vocab model
         // memang mengonfigurasikannya (header llama_tokenize).
         // parse_special = true: penanda template (<|im_start|>, dst.)
         // di prompt hasil render dikenali sebagai special token, bukan
         // teks biasa. Jangan tokenize teks mentah pengguna sendirian
         // dengan parse_special=true di Fase B.
+        //
+        // addSpecial = false HANYA untuk template Llama 3 (2026-12-01):
+        // renderLlama3 sudah menulis `<|begin_of_text|>` di awal string,
+        // dan parse_special mengubahnya menjadi token BOS. Kalau
+        // tokenizer juga menambah BOS, prompt diawali DUA token BOS —
+        // di luar distribusi latih Llama-3-Instruct, dan terbukti di
+        // perangkat membuat Llama-3.2-3B-Instruct-uncensored menolak
+        // semua sapaan ("Tidak ada jawaban untuk pertanyaan tersebut.").
+        // Qwen tidak kena karena tokenizer-nya tidak menambah BOS.
+        // Keluarga template lain tidak menulis BOS sendiri, jadi tetap
+        // memakai add_special=true seperti sebelumnya.
         var capacity = max(32, text.utf8.count + 16)
         while true {
             var tokens = [llama_token](repeating: 0, count: capacity)
@@ -303,7 +322,7 @@ extension LlamaEngine {
                         Int32(text.utf8.count),
                         tokenBuffer.baseAddress,
                         Int32(capacity),
-                        true,
+                        addSpecial,
                         true
                     )
                 }
