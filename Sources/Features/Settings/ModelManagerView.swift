@@ -44,10 +44,7 @@ public struct ModelManagerView: View {
                     }
                     ForEach(models) { descriptor in
                         HStack {
-                            ModelIconView(
-                                avatarURL: avatarURL(for: descriptor.fileName),
-                                displayName: descriptor.fileName
-                            )
+                            ModelIconView(displayName: descriptor.fileName)
                             VStack(alignment: .leading) {
                                 Text(descriptor.fileName)
                                     .lineLimit(1)
@@ -141,7 +138,7 @@ public struct ModelManagerView: View {
                 }
 
                 Section {
-                    Text("Build ini: diagnosis kecepatan per segmen + ikon model dari server + Live Activity download di Dynamic Island + Jeda memakai resume per byte; tombol Batal meminta konfirmasi dulu.")
+                    Text("Build ini: ikon per model (inisial + warna) + diagnosis kecepatan per segmen + Live Activity download di Dynamic Island + Jeda memakai resume per byte; tombol Batal meminta konfirmasi dulu.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     Text("Live Activity: \(downloader.liveActivityStatus)")
@@ -216,7 +213,7 @@ public struct ModelManagerView: View {
         let downloaded = models.contains { $0.fileName == entry.fileName }
         let active = downloader.downloads.first { $0.fileName == entry.fileName }
         HStack(alignment: .top, spacing: 12) {
-            ModelIconView(avatarURL: entry.avatarURL, displayName: entry.name)
+            ModelIconView(displayName: entry.name)
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -284,10 +281,7 @@ public struct ModelManagerView: View {
     private func downloadRow(_ item: ModelDownloadManager.DownloadItem) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 12) {
-                ModelIconView(
-                    avatarURL: avatarURL(for: item.fileName),
-                    displayName: item.fileName
-                )
+                ModelIconView(displayName: item.fileName)
                 Text(item.fileName)
                     .lineLimit(1)
             }
@@ -384,13 +378,6 @@ public struct ModelManagerView: View {
         }
     }
 
-    /// Ikon server untuk satu nama file: dicocokkan ke entri katalog
-    /// (file di luar katalog — impor manual / URL bebas — tidak punya
-    /// ikon server, jadi monogram saja).
-    private func avatarURL(for fileName: String) -> URL? {
-        ModelCatalog.all.first { $0.fileName == fileName }?.avatarURL
-    }
-
     private func startDownload() {
         let urlString = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: urlString) else {
@@ -433,41 +420,33 @@ public struct ModelManagerView: View {
 /// atau rusak. Gambar di-cache oleh URLCache sistem, jadi buka
 /// Model Manager berikutnya tidak mengunduh ulang ikon yang sama.
 private struct ModelIconView: View {
-    let avatarURL: URL?
     let displayName: String
 
     var body: some View {
         ZStack {
-            monogram
-            if let avatarURL {
-                AsyncImage(url: avatarURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                    default:
-                        Color.clear
-                    }
-                }
-            }
+            RoundedRectangle(cornerRadius: 10)
+                .fill(tileColor)
+            Text(initials)
+                .font(.headline)
+                .bold()
+                .foregroundStyle(.white)
         }
         .frame(width: 44, height: 44)
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
-    private var monogram: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 10)
-                .fill(monogramColor)
-            Text(String(displayName.prefix(1)).uppercased())
-                .font(.headline)
-                .bold()
-                .foregroundStyle(.white)
-        }
+    /// Dua huruf pertama nama model — tiap model punya tile sendiri
+    /// yang selalu sama. Hugging Face tidak menyediakan gambar per
+    /// model; foto avatar publisher membuat banyak model berbeda
+    /// menampilkan foto yang sama sehingga ikon terlihat tidak sesuai.
+    private var initials: String {
+        let lettersOnly = displayName.filter { $0.isLetter }
+        let firstTwo = String(lettersOnly.prefix(2)).uppercased()
+        if firstTwo.count == 2 { return firstTwo }
+        return String(displayName.prefix(1)).uppercased()
     }
 
-    private var monogramColor: Color {
+    private var tileColor: Color {
         let palette: [Color] = [.blue, .teal, .green, .orange, .pink, .purple, .indigo, .mint]
         let hash = displayName.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
         return palette[abs(hash) % palette.count]
