@@ -47,6 +47,11 @@ targets:
         CFBundleIconName: AppIcon
         CFBundleDisplayName: "LlamaChat"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        # Live Activity (2026-12-01): ActivityKit mewajibkan kunci ini
+        # di Info.plist target APLIKASI — tanpanya, Activity.request
+        # gagal dengan "Target does not include NSSupportsLiveActivities
+        # plist key" (error persis yang dilaporkan dari perangkat).
+        NSSupportsLiveActivities: true
         # Fase A tidak memakai jaringan sama sekali di runtime.
         # NSAppTransportSecurity sengaja TIDAK dilonggarkan di sini.
         # Download model (Fase C) memakai HTTPS standar; pengecualian
