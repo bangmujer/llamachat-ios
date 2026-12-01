@@ -14,8 +14,16 @@ public struct SamplingParameters: Equatable, Codable, Sendable {
     /// tapi `llama_sampler_init_penalties` WAJIB menerima nilai ini, jadi
     /// diekspos di sini dengan default 64 (nilai umum di llama.cpp).
     public var penaltyLastN: Int32
+    /// Batas token per jawaban. Nilai <= 0 berarti TANPA BATAS
+    /// (2026-12-01, pilihan pengguna): generation jalan sampai model
+    /// mengeluarkan EOS atau sampai konteks (n_ctx) penuh — tidak
+    /// pernah jalan selamanya, karena n_ctx selalu terbatas. Nilai
+    /// positif = batas keras seperti sebelumnya.
     public var maxTokens: Int
     public var nCtx: Int
+
+    /// Benar kalau `maxTokens` berarti tanpa batas (<= 0).
+    public var isMaxTokensUnlimited: Bool { maxTokens <= 0 }
 
     public init(
         temperature: Float = 0.7,
@@ -23,12 +31,13 @@ public struct SamplingParameters: Equatable, Codable, Sendable {
         topK: Int32 = 40,
         repeatPenalty: Float = 1.1,
         penaltyLastN: Int32 = 64,
-        // Default 1024 (sebelumnya 256): jawaban Qwen3 terpotong di
-        // tengah kalimat pada 256 karena blok <think> ikut memakan
-        // budget token. Pengguna tetap bisa mengubah per-model di
-        // Settings; batas kerasnya tetap n_ctx, dan tombol Stop selalu
-        // tersedia kalau jawaban dirasa kepanjangan.
-        maxTokens: Int = 1024,
+        // Default tanpa batas (0): generation berhenti di EOS atau
+        // saat konteks penuh. Sebelumnya default 1024 (dan 256
+        // sebelumnya lagi): jawaban terpotong di tengah kalimat.
+        // Pengguna tetap bisa memilih batas angka per-model di
+        // Settings; batas kerasnya tetap n_ctx, dan tombol Stop
+        // selalu tersedia kalau jawaban dirasa kepanjangan.
+        maxTokens: Int = 0,
         nCtx: Int = 2048
     ) {
         self.temperature = temperature
