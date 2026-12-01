@@ -177,11 +177,15 @@ public struct SettingsView: View {
                         Slider(value: $repeatPenalty, in: 1...2, step: 0.05)
                     }
                     Picker("Max tokens", selection: $maxTokens) {
+                        Text("Tanpa batas (sampai EOS)").tag(0)
                         ForEach(Array(stride(from: 64, through: 2048, by: 64)), id: \.self) { value in
                             Text("\(value)").tag(value)
                         }
                     }
                     .pickerStyle(.menu)
+                    Text("Tanpa batas berarti generation jalan sampai model selesai sendiri (EOS) atau konteks penuh; tombol Stop selalu tersedia.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                     Picker("Konteks (n_ctx)", selection: $nCtx) {
                         ForEach(nCtxOptions, id: \.self) { value in
                             Text("\(value)").tag(value)
