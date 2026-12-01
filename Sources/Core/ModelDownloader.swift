@@ -1132,13 +1132,13 @@ public final class ModelDownloadManager: ObservableObject {
 
 // MARK: - Worker segmen (sesi sendiri ala MDM)
 
-/// Satu segmen download: satu `URLSession` sendiri (konfigurasi
-/// default + `waitsForConnectivity`, persis `DownloadEngine` MDM),
-/// satu delegate, satu handle file part. Callback `didReceive data`
-/// berjalan di antrean delegate bawaan sesi itu (konkuren antar
-/// segmen), menulis byte langsung ke file part. Manager hanya
-/// menerima hitungan byte (`onProgress`, hop asinkron) dan laporan
-/// akhir (`onFinished`, tepat satu kali).
+/// Satu segmen download: satu download task di sesi background
+/// bersama (daemon sistem meneruskan transfer walau app pindah ke
+/// background atau dibunuh), satu handle file part. Daemon menulis
+/// ke file temp; worker menyalinnya (streaming) ke file part saat
+/// task selesai. Manager hanya menerima hitungan byte
+/// (`onProgress`, hop asinkron) dan laporan akhir (`onFinished`,
+/// tepat satu kali).
 ///
 /// `startingReceived` adalah byte yang sudah tersimpan saat worker
 /// dibuat; `Range` diminta dari byte itu. File part direkonsiliasi
@@ -1174,7 +1174,12 @@ private struct SegmentAttemptReport {
 /// dibatalkan — byte yang sudah tertulis di file part tetap utuh
 /// dan dipakai lagi saat Lanjutkan, yang menghitung ulang dari
 /// ukuran file di disk.
-final class BackgroundDownloadDelegate: NSObject, URLSessionDataDelegate {
+///
+/// WAJIB download task: sesi background HANYA mendukung
+/// download/upload task. Data task diputus daemon (-997) begitu
+/// app di-background — terbukti di log perangkat MDM 1 Des 2026,
+/// yang memakai pola sesi bersama yang sama.
+final class BackgroundDownloadDelegate: NSObject, URLSessionDownloadDelegate {
     static let shared = BackgroundDownloadDelegate()
 
     private var workers: [Int: SegmentWorker] = [:]
@@ -1200,25 +1205,17 @@ final class BackgroundDownloadDelegate: NSObject, URLSessionDataDelegate {
         return workers[taskIdentifier]
     }
 
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        guard let worker = worker(for: dataTask.taskIdentifier) else {
-            completionHandler(.cancel)
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard let worker = worker(for: downloadTask.taskIdentifier) else {
+            downloadTask.cancel()
             return
         }
-        worker.urlSession(session, dataTask: dataTask, didReceive: response, completionHandler: completionHandler)
+        worker.urlSession(session, downloadTask: downloadTask, didWriteData: bytesWritten, totalBytesWritten: totalBytesWritten, totalBytesExpectedToWrite: totalBytesExpectedToWrite)
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard let worker = worker(for: dataTask.taskIdentifier) else {
-            dataTask.cancel()
-            return
-        }
-        worker.urlSession(session, dataTask: dataTask, didReceive: data)
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard let worker = worker(for: downloadTask.taskIdentifier) else { return }
+        worker.urlSession(session, downloadTask: downloadTask, didFinishDownloadingTo: location)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -1301,7 +1298,7 @@ enum BackgroundDownloadSession {
     }
 }
 
-private final class SegmentWorker: NSObject, URLSessionDataDelegate {
+private final class SegmentWorker: NSObject, URLSessionDownloadDelegate {
 
     enum Outcome {
         /// Selesai bersih; `received` = total byte di file part.
@@ -1326,9 +1323,12 @@ private final class SegmentWorker: NSObject, URLSessionDataDelegate {
     var onProgress: ((Int64) -> Void)?
     var onFinished: ((Outcome) -> Void)?
 
-    private var task: URLSessionDataTask?
+    private var task: URLSessionDownloadTask?
     private var handle: FileHandle?
     private var received: Int64 = 0
+    /// Total byte yang dilaporkan `didWriteData` sejauh ini;
+    /// dipakai menghitung delta progres per callback.
+    private var lastTotalWritten: Int64 = 0
     private var responseError: Error?
     private var sawRangeIgnored = false
     private var finished = false
@@ -1389,7 +1389,7 @@ private final class SegmentWorker: NSObject, URLSessionDataDelegate {
             let from = range.start + received
             request.setValue("bytes=\(from)-\(range.end)", forHTTPHeaderField: "Range")
         }
-        let task = session.dataTask(with: request)
+        let task = session.downloadTask(with: request)
         task.taskDescription = "llama:\(downloadID.uuidString):\(segmentIndex)"
         self.task = task
         startedAt = Date()
@@ -1463,68 +1463,92 @@ private final class SegmentWorker: NSObject, URLSessionDataDelegate {
         onFinished?(outcome)
     }
 
-    // MARK: URLSessionDataDelegate
+    // MARK: URLSessionDownloadDelegate
 
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        guard let http = response as? HTTPURLResponse else {
-            responseError = NSError(
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        if firstDataAt == nil { firstDataAt = Date() }
+        let delta = totalBytesWritten - lastTotalWritten
+        lastTotalWritten = totalBytesWritten
+        guard delta > 0 else { return }
+        onProgress?(delta)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        // Validasi respons di sini (dulu di didReceive response):
+        // download task tidak punya callback respons terpisah.
+        guard let http = downloadTask.response as? HTTPURLResponse else {
+            let error = NSError(
                 domain: "LlamaChatDownload", code: -1,
                 userInfo: [NSLocalizedDescriptionKey: "Server tidak merespons dengan benar."]
             )
-            completionHandler(.cancel)
+            responseError = error
+            complete(with: .failed(error))
             return
         }
         statusCode = http.statusCode
         if range != nil {
             if http.statusCode == 200 {
-                // Server mengabaikan Range: laporkan supaya manager
-                // mengulang sebagai satu file utuh.
+                // Server mengabaikan Range: jangan salin (file temp
+                // berisi file utuh); manager mengulang sebagai satu
+                // file utuh.
                 sawRangeIgnored = true
-                completionHandler(.cancel)
+                complete(with: .rangeIgnored)
                 return
             }
             guard http.statusCode == 206 else {
-                responseError = NSError(
+                let error = NSError(
                     domain: "LlamaChatDownload", code: http.statusCode,
                     userInfo: [NSLocalizedDescriptionKey: "Server menolak download (HTTP \(http.statusCode))."]
                 )
-                completionHandler(.cancel)
+                responseError = error
+                complete(with: .failed(error))
                 return
             }
-            completionHandler(.allow)
-            return
+        } else {
+            guard http.statusCode == 200 || http.statusCode == 206 else {
+                let error = NSError(
+                    domain: "LlamaChatDownload", code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "Server menolak download (HTTP \(http.statusCode))."]
+                )
+                responseError = error
+                complete(with: .failed(error))
+                return
+            }
         }
-        guard http.statusCode == 200 || http.statusCode == 206 else {
-            responseError = NSError(
-                domain: "LlamaChatDownload", code: http.statusCode,
-                userInfo: [NSLocalizedDescriptionKey: "Server menolak download (HTTP \(http.statusCode))."]
+        guard let handle else {
+            let error = NSError(
+                domain: "LlamaChatDownload", code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "File part tidak siap."]
             )
-            completionHandler(.cancel)
+            complete(with: .failed(error))
             return
         }
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard !data.isEmpty, let handle else { return }
-        if firstDataAt == nil { firstDataAt = Date() }
+        // Salin file temp ke file part (append), streaming 1 MB per
+        // baca supaya RAM tidak menampung satu segmen utuh. Byte
+        // yang menempel dihitung dari hasil salinan; kalau task
+        // gagal, salinan tidak pernah jalan dan Lanjutkan menghitung
+        // ulang dari ukuran file di disk.
         do {
-            try handle.write(contentsOf: data)
+            let source = try FileHandle(forReadingFrom: location)
+            defer { try? source.close() }
+            while let chunk = try source.read(upToCount: 1 << 20), !chunk.isEmpty {
+                try handle.write(contentsOf: chunk)
+                received += Int64(chunk.count)
+            }
         } catch {
-            responseError = error
-            dataTask.cancel()
+            complete(with: .failed(error))
             return
         }
-        received += Int64(data.count)
-        onProgress?(Int64(data.count))
+        complete(with: .completed(received: received))
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        // didFinishDownloadingTo sudah menyelesaikan upaya ini
+        // (selesai/gagal/Range diabaikan); didComplete yang datang
+        // sesudahnya tidak boleh menimpa outcome-nya. Jalur ini
+        // hanya untuk kegagalan tanpa didFinish (jaringan putus,
+        // dibatalkan).
+        guard storedOutcome == nil else { return }
         let outcome: Outcome
         if sawRangeIgnored {
             outcome = .rangeIgnored
